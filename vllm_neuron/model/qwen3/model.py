@@ -26,6 +26,7 @@ from transformers import PretrainedConfig
 from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
+from vllm_neuron import envs
 from nkilib.core.utils.common_types import NormType
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import NeuronConfig
@@ -42,11 +43,21 @@ from vllm_neuron.utils.weight_loader import (
 
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
-from ..kv_cache import paged_slot_indices
+from ..kv_cache import build_per_head_slot_mapping, paged_slot_indices
 from ..qwen3_vl.utils.decode_kv import build_per_head_block_table, scatter_new_kv
 from .config import Qwen3Config
 
 logger = logging.getLogger(__name__)
+_LOGGED_FEATURES: set = set()
+
+
+# Off-graph, because a bare logger call fails a fullgraph torch.compile trace.
+# It confirms that a flagged path was really traced, not just requested.
+@torch._dynamo.assume_constant_result
+def _log_feature(name: str) -> None:
+    if name not in _LOGGED_FEATURES:
+        _LOGGED_FEATURES.add(name)
+        logger.info("[qwen3_decode] active=%s", name)
 
 
 # =============================================================================
@@ -187,6 +198,11 @@ class Qwen3Attention(nn.Module):
         # KV caches bound externally
         self.k_cache = None
         self.v_cache = None
+        self.inkernel_kv_update = envs.VLLM_NEURON_QWEN3_INKERNEL_KV
+        # 3D views for the nkh == 1 kernel. bind_kv_cache makes them, because
+        # the kernel's in-place write needs a plain graph input.
+        self.k_cache_3d = None
+        self.v_cache_3d = None
         self.k_scale = None
         self.v_scale = None
         self.k_scale_float = 1.0
@@ -439,6 +455,7 @@ class Qwen3Attention(nn.Module):
             .to(self.dtype)
         )
 
+        custom_mask = attention_mask is not None
         if attention_mask is None:
             # Positions are required to construct the causal attention mask.
             assert positions is not None
@@ -451,6 +468,19 @@ class Qwen3Attention(nn.Module):
                 s_prior=S_ctx,
                 start_pos=None,
                 block_len=block_size,
+            )
+
+        if self._use_inkernel_kv_update(nkh, custom_mask):
+            return self._decode_with_inkernel_kv_update(
+                X=X,
+                cos_kernel=cos_kernel,
+                sin_kernel=sin_kernel,
+                attention_mask=attention_mask,
+                block_table=block_table,
+                block_size=block_size,
+                slot_mapping=slot_mapping,
+                batch_size=B,
+                nkh=nkh,
             )
 
         # GQA (nkh > 1, e.g. TP=4 on the 8-KV-head 32B model) reaches the fused
@@ -595,6 +625,88 @@ class Qwen3Attention(nn.Module):
         return output
 
 
+    def _use_inkernel_kv_update(self, nkh: int, custom_mask: bool) -> bool:
+        """Whether this decode step lets the kernel write the KV cache."""
+        if not self.inkernel_kv_update or custom_mask:
+            return False
+        # BF16 KV only. The FP8 write path is not covered.
+        if self.k_cache.dtype != torch.bfloat16:
+            return False
+        return nkh > 1 or self.k_cache.dim() == 3 or self.k_cache_3d is not None
+
+    def _decode_with_inkernel_kv_update(
+        self,
+        X: torch.Tensor,
+        cos_kernel: torch.Tensor,
+        sin_kernel: torch.Tensor,
+        attention_mask: torch.Tensor,
+        block_table: torch.Tensor,
+        block_size: int,
+        slot_mapping: torch.Tensor,
+        batch_size: int,
+        nkh: int,
+    ) -> torch.Tensor:
+        """Same decode attention, with the KV write done by the kernel.
+
+        Follows ``model/qwen3_asr/model_bf16.py``. The input RMSNorm stays
+        unfused, as in the default path.
+        """
+        _log_feature("inkernel_kv_update")
+        if nkh > 1:
+            active_blocks_table = build_per_head_block_table(block_table, nkh).to(
+                torch.int32
+            )
+            k_cache, v_cache = self.k_cache, self.v_cache
+        else:
+            active_blocks_table = block_table.to(torch.int32)
+            k_cache = self.k_cache_3d if self.k_cache_3d is not None else self.k_cache
+            v_cache = self.v_cache_3d if self.v_cache_3d is not None else self.v_cache
+
+        # Physical slots in the layout the kernel expects. It reads uint32, and a
+        # -1 pad wraps to a value outside the pool, which the kernel skips.
+        kv_cache_update_idx = build_per_head_slot_mapping(
+            slot_mapping, block_size, nkh, batch_size
+        ).to(torch.uint32)
+
+        output = NF.attention_decode(
+            X=X,
+            X_hidden_dim_actual=self.hidden_size,
+            rmsnorm_X_enabled=False,
+            W_qkv=self.qkv_proj_weight,
+            bias_qkv=None,
+            rmsnorm_QK_pre_rope_enabled=True,
+            rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
+            rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1),
+            rmsnorm_QK_pre_rope_W_K=self.k_norm.weight.view(1, -1),
+            rmsnorm_QK_post_rope_enabled=False,
+            cos=cos_kernel,
+            sin=sin_kernel,
+            rope_contiguous_layout=True,
+            K_cache_transposed=False,
+            active_blocks_table=active_blocks_table,
+            K_cache=k_cache,
+            V_cache=v_cache,
+            attention_mask=attention_mask,
+            softmax_scale=self.scaling / self.k_scale_float,
+            sink=None,
+            update_cache=True,
+            kv_cache_update_idx=kv_cache_update_idx,
+            W_out=self.o_proj_weight / self.v_scale_float,
+            bias_out=None,
+            transposed_out=False,
+            out_in_sb=False,
+            attention_dp=1,
+            attention_dp_group=None,
+            attention_dp_rank=0,
+            kv_needs_a2a=False,
+        )
+
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+
+        return output
+
+
 # =============================================================================
 # Section 4: Dense MLP
 # Mixed: PARALLELISM (TP intermediate sharding, SP collectives) +
@@ -688,6 +800,32 @@ class Qwen3MLP(nn.Module):
 
         return output
 
+    def forward_decode_fused(
+        self,
+        attn_out: torch.Tensor,
+        residual: torch.Tensor,
+        norm: Qwen3RMSNorm,
+    ) -> torch.Tensor:
+        """Decode only: the MLP kernel does ``residual + attn_out``, the
+        post-attention RMSNorm and the MLP, and returns the residual sum too."""
+        _log_feature("fused_mlp_norm")
+        output, attn_residual = NF.mlp(
+            attn_out,
+            self.gate_proj_weight,
+            self.up_proj_weight,
+            self.down_proj_weight,
+            eps=norm.variance_epsilon,
+            ln_w=norm.weight.view(1, -1),
+            norm_type=NormType.RMS_NORM,
+            fused_add_tensor=residual,
+            store_fused_add_result=True,
+        )
+
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+
+        return attn_residual + output
+
 
 # =============================================================================
 # Section 5: Decoder Layer
@@ -712,6 +850,7 @@ class Qwen3DecoderLayer(nn.Module):
         self.self_attn = Qwen3Attention(config, layer_idx=layer_idx)
         self.mlp = Qwen3MLP(config)
         self.layer_idx = layer_idx
+        self.fuse_mlp_norm = envs.VLLM_NEURON_QWEN3_FUSE_MLP_NORM
 
     def _is_decode(self, attn_metadata) -> bool:
         layer_name = f"layers.{self.layer_idx}.self_attn"
@@ -744,6 +883,10 @@ class Qwen3DecoderLayer(nn.Module):
             position_embeddings=position_embeddings,
             attn_metadata=attn_metadata,
         )
+        if self.fuse_mlp_norm and is_decode and type(self.mlp) is Qwen3MLP:
+            return self.mlp.forward_decode_fused(
+                hidden_states, residual, self.post_attention_layernorm
+            )
         hidden_states = residual + hidden_states
 
         residual = hidden_states
@@ -1162,8 +1305,19 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
             layer_name = f"layers.{i}.self_attn"
             if layer_name not in kv_caches:
                 raise KeyError(f"KV cache for layer {layer_name} not initialized")
-            layer.self_attn.k_cache = kv_caches[layer_name][0]
-            layer.self_attn.v_cache = kv_caches[layer_name][1]
+            k_cache, v_cache = kv_caches[layer_name][0], kv_caches[layer_name][1]
+            layer.self_attn.k_cache = k_cache
+            layer.self_attn.v_cache = v_cache
+            layer.self_attn.k_cache_3d = None
+            layer.self_attn.v_cache_3d = None
+            # Made here, once, so the decode graph gets plain inputs.
+            if (
+                envs.VLLM_NEURON_QWEN3_INKERNEL_KV
+                and k_cache.dim() == 4
+                and k_cache.shape[1] == 1
+            ):
+                layer.self_attn.k_cache_3d = k_cache.squeeze(1)
+                layer.self_attn.v_cache_3d = v_cache.squeeze(1)
 
     # ── Weight Loading ────────────────────────────────────────────────────
 

@@ -81,6 +81,9 @@ if TYPE_CHECKING:
     # group, in place of all_gather[TP] followed by all_gather[lm_head_dp].
     VLLM_NEURON_TAIL_FLAT_ROW_GATHER: bool = False
     VLLM_NEURON_ATTN_MASK_TORCH: bool = False
+    # Dense Qwen3 BF16 decode experiments. Both are off by default.
+    VLLM_NEURON_QWEN3_INKERNEL_KV: bool = False
+    VLLM_NEURON_QWEN3_FUSE_MLP_NORM: bool = False
     VLLM_NEURON_ATTN_PV_SWAP: bool = False
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
@@ -441,6 +444,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # logits on the packed-FP8 QK-swap path (NKI-1460). Off by default.
     "VLLM_NEURON_ATTN_MASK_TORCH": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_MASK_TORCH")) or False
+    ),
+    # Dense Qwen3 BF16 decode: let the fused attention kernel write the KV cache.
+    "VLLM_NEURON_QWEN3_INKERNEL_KV": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INKERNEL_KV")) or False
+    ),
+    # Dense Qwen3 BF16 decode: fold the attention residual add and the
+    # post-attention RMSNorm into the MLP kernel.
+    "VLLM_NEURON_QWEN3_FUSE_MLP_NORM": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_FUSE_MLP_NORM")) or False
     ),
     # Skip prefill warmup/compilation without requiring kv-transfer-config.
     # Useful for decode-only profiling workflows.

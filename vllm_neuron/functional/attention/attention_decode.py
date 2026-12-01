@@ -12,6 +12,7 @@ from nkilib.experimental.transformer.attention_block_tkg_sharding import (
 # [B, kv_heads, num_blocks]; a 2D-table GQA request routes to the torch fallback
 # (see _can_use_attention_block_kernel).
 
+import logging
 from typing import Optional, Tuple
 
 import torch
@@ -29,6 +30,9 @@ from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron import envs
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+logger = logging.getLogger(__name__)
+_LOGGED_DECODE_PATHS: set = set()
 
 
 def _pv_swapped_layout_admit_d128(atp, cfg, sbm, fa_ctx, TC):
@@ -1366,6 +1370,41 @@ def _can_use_attention_block_kernel(
     return True
 
 
+def _attention_block_kernel_fallback_reason(
+    X: Tensor,
+    V_cache: Optional[Tensor],
+    active_blocks_table: Optional[Tensor],
+    attention_dp: int,
+) -> str:
+    """Say why ``_can_use_attention_block_kernel`` returned False (same order)."""
+    if not can_run_kernel(X):
+        return "can_run_kernel is False (device, CPU mode or kernels disabled)"
+    if attention_dp > 1:
+        return "attention_dp > 1"
+    if X.shape[2] % _PMAX != 0:
+        return "hidden size is not a multiple of 128"
+    if _infer_kv_heads(V_cache) > 1 and (
+        active_blocks_table is None or active_blocks_table.dim() < 3
+    ):
+        return "more than one KV head per rank without a per-head (3D) block table"
+    if V_cache.shape[-1] % 2 != 0:
+        return "head dim is odd"
+    return "unknown"
+
+
+# A bare logger call inside a torch.compile(fullgraph=True) trace fails the build,
+# so this runs off-graph (it fires when the graph is traced, not on every step).
+@torch._dynamo.assume_constant_result
+def _log_decode_path(used_kernel: bool, reason: str) -> None:
+    if (used_kernel, reason) in _LOGGED_DECODE_PATHS:
+        return
+    _LOGGED_DECODE_PATHS.add((used_kernel, reason))
+    if used_kernel:
+        logger.info("[attention_decode] path=kernel")
+    else:
+        logger.warning("[attention_decode] path=torch_fallback reason=%s", reason)
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -1702,6 +1741,14 @@ def attention_decode(
         V_cache=V_cache,
         active_blocks_table=active_blocks_table,
         attention_dp=attention_dp,
+    )
+    _log_decode_path(
+        bool(can_use_kernel),
+        ""
+        if can_use_kernel
+        else _attention_block_kernel_fallback_reason(
+            X, V_cache, active_blocks_table, attention_dp
+        ),
     )
 
     # 2D-table GQA is already routed to the torch fallback by
